@@ -40,6 +40,9 @@ class PassdHandler(socketserver.StreamRequestHandler):
 class PassdUnixServer(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
     allow_reuse_address = True
+    # socketserver defaults to a listen backlog of 5; a burst of concurrent local
+    # clients then gets ECONNREFUSED (seen on macOS) instead of queueing.
+    request_queue_size = 128
 
     def __init__(self, socket_path: Path, service):
         self.socket_path = socket_path

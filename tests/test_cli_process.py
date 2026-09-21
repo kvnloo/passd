@@ -101,6 +101,7 @@ class CliProcessE2E(unittest.TestCase):
 class _CapHandler(BaseHTTPRequestHandler):
     secret = "process-cap-secret"
     def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))  # drain body: unread bytes make macOS RST
         if self.headers.get("Authorization") != f"Bearer {self.secret}":
             self.send_response(401); self.end_headers(); return
         self.send_response(200); self.send_header("Content-Type", "application/json"); self.end_headers()

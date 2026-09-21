@@ -227,6 +227,50 @@ passd capability invoke openrouter.infer \
 
 `passd` injects the credential on the custody side and returns the provider response. The secret is never returned as a separate field, redirects are disabled, and exact secret echoes are redacted.
 
+## Google service-account capabilities (`google_service_account`)
+
+For Google Cloud admin APIs passd holds a service-account JSON key and mints OAuth access tokens inside custody. Agents never see the private key or the access token, and every call needs a human-approved lease, like a `sudo` prompt.
+
+```bash
+passd item import-google-sa --vault Google --title credential-minter --key-file minter.json
+passd capability put-google-sa gcp.apikeys.create \
+  --backing-uri 'pass://Google/credential-minter/service_account_json' \
+  --scope https://www.googleapis.com/auth/cloud-platform \
+  --host apikeys.googleapis.com \
+  --method POST --method GET \
+  --path-prefix /v2/projects/PID/locations/global/keys --path-prefix /v2/operations \
+  --response-secret-field keyString
+```
+
+At invoke time passd signs an RS256 JWT (`iss`/`sub` = `client_email`, `aud` = `token_uri`, `exp - iat <= 3600`) with the SA key, exchanges it at `https://oauth2.googleapis.com/token`, which is the only token endpoint it accepts, and injects `Authorization: Bearer …` into the approved request. The token is cached in memory per lease only.
+
+Differences from `http_secret`:
+
+- **Body-bound leases.** The request stores the SHA-256 of the exact body. `access pending` shows a readable `summary` (e.g. `create API key 'yt' restricted to youtube.googleapis.com in project PID`), the full `url`, a `body_preview`, and `body_sha256`.
+- **Several hosts and path prefixes** per capability. Hosts must be `*.googleapis.com`. Pass `--host` on request/invoke when there is more than one.
+- **Response hygiene.** Fields named in `response_secret_fields` (default `keyString`, `privateKeyData`) are moved into custody as new items. In the agent response they become `passd-redacted:pass://VAULT/itm_…/FIELD`, and the references are listed in `custody_refs` and in the audit log. If the provider returns a non-JSON body, passd withholds it. `--reveal-response-secrets` returns the values as well; the default is redact + store.
+
+The full GCP role list, the three recommended capabilities and the approval walkthrough are in [examples/google-minter-sa-key.md](examples/google-minter-sa-key.md).
+
+## Google user-OAuth capabilities (`google_user_oauth`)
+
+For Gmail and other user-scoped Google APIs, passd holds an OAuth **Desktop** client JSON plus a refresh token and mints access tokens inside custody. Agents never see the refresh token, the client secret or the access token, and every call needs a human-approved lease.
+
+```bash
+# Secrets come from STDIN only: client JSON first, then the refresh token. No argv secrets.
+{ cat client_secret.json; echo; cat refresh-token.txt; } | passd item import-google-user --vault Google --title kevin-gmail --scopes https://www.googleapis.com/auth/gmail.readonly
+# or let passd run the loopback login (PKCE, 127.0.0.1 random port); it prints only the consent URL
+passd item google-user-login --vault Google --title kevin-gmail --scopes https://www.googleapis.com/auth/gmail.readonly < client_secret.json
+passd capability put-google-user gmail.readonly.search \
+  --backing-uri 'pass://Google/kevin-gmail/google_user_grant' \
+  --scope https://www.googleapis.com/auth/gmail.readonly \
+  --host gmail.googleapis.com --method GET --path-prefix /gmail/v1/users/me/messages
+```
+
+passd exchanges the refresh token at `https://oauth2.googleapis.com/token` (the only endpoint it accepts), asking only for the capability's scopes, which must be a subset of the stored grant's. The access token is cached in memory per lease and evicted at the earlier of token expiry minus 60s and lease expiry, and on revoke, exhaustion or stale.
+
+Differences from `google_service_account`: the exact query string (for example a Gmail search) is bound into the lease; responses are returned as-is, but any `access_token`/`refresh_token`/`id_token` field is redacted; there is no minted-secret custody. `access pending` shows a plain-English `summary` such as `read Gmail: search "from:example.com" (metadata)`; anything using `gmail.send`/`gmail.modify`-style scopes, or a non-GET method, reads as `DANGEROUS`. See [examples/gmail-reader.md](examples/gmail-reader.md).
+
 ## Legacy compatibility
 
 v0.2 exact-selector APIs remain available for migration/tests:
@@ -237,6 +281,16 @@ v0.2 exact-selector APIs remain available for migration/tests:
 - optional `metadata.read`, `secret.use`, `secret.reveal` machine scopes.
 
 They are not the recommended AI-native interface. A default v0.3 agent lacks those scopes.
+
+## One Google master, everything else minted (`--role master`, `--mint`)
+
+Instead of a service-account key, keep **one** Google master in custody: your own `google_user_oauth` grant, logged in once with `passd item google-user-login --role master --scopes cloud-platform,gmail.readonly,userinfo.email`. The master is never usable for a raw API call. A capability backed by it must declare a mint mode, and passd refuses `--mint none` on a master:
+
+- `downscope`: refresh the master with a narrower `scope` (never cloud-platform). Used for Gmail, which service accounts cannot reach.
+- `impersonate`: the master's cloud-platform token is sent only to `oauth2.googleapis.com` and `iamcredentials.googleapis.com`, to mint a child token for a declared service account (`--target-service-account`) with exactly the capability's scopes and `lifetime <= lease TTL <= 1h`. cloud-platform for a child needs `--allow-broad-scope` and reads as BROAD on the approval card.
+- `mint_api_key` / `mint_sa_key`: create a restricted API key (`restrictions.apiTargets` required) or, with `--allow-sa-key`, a service-account key. Both need `--key-ttl`; the key goes to custody and `passd mint sweep` deletes it at Google and in custody when it expires.
+
+Child tokens are in-memory, per-lease, and evicted with the lease like the other Google kinds. Every mint is audited (mode, scopes, target SA, lifetime, key id, expiry; never values). Full guide: [examples/google-minter.md](examples/google-minter.md); the earlier SA-key guide is [examples/google-minter-sa-key.md](examples/google-minter-sa-key.md).
 
 ## Authority kernel alignment
 

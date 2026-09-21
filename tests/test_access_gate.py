@@ -5,7 +5,7 @@ import tempfile
 import threading
 import time
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -16,6 +16,12 @@ from passd.service import PassdService
 
 MASTER = "correct horse battery staple"
 SECRET = "sk-hitl-secret"
+
+
+class _Server(ThreadingHTTPServer):
+    # Default listen backlog (5) resets bursts of concurrent clients on macOS.
+    request_queue_size = 128
+    daemon_threads = True
 
 
 class AuthHandler(BaseHTTPRequestHandler):
@@ -69,7 +75,7 @@ class AccessGateTest(unittest.TestCase):
             admin_password=MASTER,
         )
         self.token = self.agent["token"]
-        self.http = HTTPServer(("127.0.0.1", 0), AuthHandler)
+        self.http = _Server(("127.0.0.1", 0), AuthHandler)
         self.http_thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.http_thread.start()
         self.host = "127.0.0.1"
