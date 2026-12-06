@@ -122,7 +122,9 @@ class PassdService:
         return open_sealed(vault_key, row["wrapped_key"], aad=f"passd/item/{row['id']}/key".encode())
 
     def _item_payload(self, row) -> dict:
-        vrow = self.db.execute("SELECT * FROM vaults WHERE id=?", (row["vault_id"],)).fetchone()
+        # One sqlite connection is shared by all handler threads: serialize reads.
+        with self._db_lock:
+            vrow = self.db.execute("SELECT * FROM vaults WHERE id=?", (row["vault_id"],)).fetchone()
         if not vrow:
             raise NotFound("item's vault no longer exists")
         vkey = self._vault_key(vrow)
@@ -546,7 +548,8 @@ class PassdService:
         return self._public_capability(row)
 
     def get_capability_row(self, capability_id: str):
-        row = self.db.execute("SELECT * FROM capabilities WHERE id=?", (str(capability_id).strip().lower(),)).fetchone()
+        with self._db_lock:
+            row = self.db.execute("SELECT * FROM capabilities WHERE id=?", (str(capability_id).strip().lower(),)).fetchone()
         if not row:
             raise NotFound(f"capability not found: {capability_id}")
         return row
