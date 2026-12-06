@@ -88,6 +88,22 @@ CREATE TABLE IF NOT EXISTS audit (
     detail_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_audit_agent_ts ON audit(agent_id, ts DESC);
+
+-- Long-lived artifacts minted by a master-backed capability (API keys, SA keys).
+-- Only resource names and expiry live here; key material lives in custody items.
+CREATE TABLE IF NOT EXISTS minted_artifacts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    capability_id TEXT NOT NULL,
+    lease_id TEXT,
+    item_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    deleted_at INTEGER,
+    UNIQUE(kind, resource)
+);
+CREATE INDEX IF NOT EXISTS idx_minted_expiry ON minted_artifacts(deleted_at, expires_at);
 """
 
 

@@ -111,12 +111,14 @@ def build_parser() -> argparse.ArgumentParser:
     gu.add_argument("--vault", required=True)
     gu.add_argument("--title", required=True)
     gu.add_argument("--scopes", required=True, help="space/comma separated OAuth scopes the refresh token was granted")
+    gu.add_argument("--role", choices=["master"], help="mark this grant the Google master: usable only through mint capabilities")
     gu.add_argument("--note", default="")
     gl = ins.add_parser("google-user-login", help="admin: OAuth loopback login on this host; client JSON on STDIN, prints only the consent URL")
     gl.add_argument("--vault", required=True)
     gl.add_argument("--title", required=True)
     gl.add_argument("--scopes", required=True, help="space/comma separated OAuth scopes to request")
     gl.add_argument("--timeout", type=float, default=300.0)
+    gl.add_argument("--role", choices=["master"], help="mark this grant the Google master: usable only through mint capabilities")
     gl.add_argument("--note", default="")
     vw = ins.add_parser("view")
     vw.add_argument("uri")
@@ -181,6 +183,11 @@ def build_parser() -> argparse.ArgumentParser:
     gu.add_argument("--method", action="append", default=[], help="allowed HTTP method; repeatable (default GET)")
     gu.add_argument("--path-prefix", action="append", default=[], help="allowed path prefix; repeatable")
     gu.add_argument("--timeout", type=float, default=20.0)
+    gu.add_argument("--mint", choices=["none", "downscope", "impersonate", "mint_api_key", "mint_sa_key"], default="none", help="required (not none) when the backing item is the master")
+    gu.add_argument("--target-service-account", help="SA email (…iam.gserviceaccount.com) to impersonate for impersonate/mint_api_key/mint_sa_key")
+    gu.add_argument("--allow-broad-scope", action="store_true", help="permit cloud-platform for an impersonated child token")
+    gu.add_argument("--allow-sa-key", action="store_true", help="permit minting a service-account JSON key (mint_sa_key only)")
+    gu.add_argument("--key-ttl", help="lifetime of a minted API/SA key, e.g. 7d (mandatory for mint_api_key/mint_sa_key)")
     cr = cps.add_parser("request", help="agent: request a short-lived lease for one exact capability invocation")
     cr.add_argument("capability_id")
     cr.add_argument("--method", default="POST")
@@ -246,6 +253,10 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--reason")
     b.add_argument("--timeout", type=float, default=20)
 
+    mt = sub.add_parser("mint", help="admin: minted long-lived keys (API keys, SA keys) created through the Google master")
+    mts = mt.add_subparsers(dest="mint_command", required=True)
+    mts.add_parser("list", help="list live minted keys (ids and expiry only)")
+    mts.add_parser("sweep", help="delete expired minted keys at Google and their custody items (idempotent; safe in cron)")
     s = sub.add_parser("sync", help="snapshot import/export bridges")
     ss = s.add_subparsers(dest="sync_command", required=True)
     imp = ss.add_parser("import-proton", help="upsert an unencrypted Proton Pass ZIP/data.json export")
@@ -315,6 +326,7 @@ def main(argv=None) -> int:
                 output(client.call("google_user.import", {
                     "vault": args.vault, "title": args.title, "client_json": json.dumps({"installed": client_data}),
                     "refresh_token": refresh, "scopes": args.scopes.replace(",", " ").split(), "note": args.note,
+                    "role": args.role,
                 }, admin_password=password_from_env()))
             elif args.item_command == "google-user-login":
                 text = sys.stdin.read(google_user.MAX_IMPORT_STDIN + 1)
@@ -334,6 +346,7 @@ def main(argv=None) -> int:
                 output(client.call("google_user.import", {
                     "vault": args.vault, "title": args.title, "client_json": json.dumps({"installed": client_data}),
                     "refresh_token": refresh, "scopes": granted, "note": args.note,
+                    "role": args.role,
                 }, admin_password=admin))
             elif args.item_command == "import-google-sa":
                 key_json = args.key_file.expanduser().read_text()
@@ -380,7 +393,7 @@ def main(argv=None) -> int:
                     params["port"] = args.port
                 output(client.call("capability.put", params, admin_password=password_from_env()))
             elif args.capability_command == "put-google-user":
-                output(client.call("capability.put", {
+                params = {
                     "id": args.capability_id,
                     "description": args.description,
                     "kind": "google_user_oauth",
@@ -390,7 +403,18 @@ def main(argv=None) -> int:
                     "methods": args.method or ["GET"],
                     "path_prefixes": args.path_prefix,
                     "timeout_seconds": args.timeout,
-                }, admin_password=password_from_env()))
+                }
+                if args.mint != "none":
+                    params["mint"] = args.mint
+                    if args.target_service_account:
+                        params["target_service_account"] = args.target_service_account
+                    if args.allow_broad_scope:
+                        params["allow_broad_scope"] = True
+                    if args.allow_sa_key:
+                        params["allow_sa_key"] = True
+                    if args.key_ttl:
+                        params["key_ttl_seconds"] = parse_ttl(args.key_ttl)
+                output(client.call("capability.put", params, admin_password=password_from_env()))
             elif args.capability_command == "put-google-sa":
                 params = {
                     "id": args.capability_id,
@@ -471,6 +495,9 @@ def main(argv=None) -> int:
             output(client.call("broker.http", {"uri": args.uri, "url": args.url, "method": args.method, "header": args.header, "prefix": args.prefix, "body": args.body, "headers": kv_pairs(args.header_extra), "timeout": args.timeout}, **kwargs))
             return 0
 
+        if args.command == "mint":
+            output(client.call("mint.list" if args.mint_command == "list" else "mint.sweep", {}, admin_password=password_from_env()))
+            return 0
         if args.command == "sync":
             result = import_export(client, args.path, admin_password=password_from_env())
             output(result)
