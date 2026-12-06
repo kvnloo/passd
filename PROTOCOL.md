@@ -183,6 +183,18 @@ Admin defines a `google_service_account` capability:
 
 Invoke result: `{status, headers, body, custody_refs?, body_withheld?}`. String values under `response_secret_fields` anywhere in a JSON response are stored as new items, and in the body they are replaced with `passd-redacted:pass://VAULT/ITEM_ID/FIELD`. The access token never appears in results, errors or audit records.
 
+## Google user-OAuth capabilities
+
+Admin stores an OAuth Desktop client and refresh token (validated; returns metadata only: `client_id_suffix`, `scopes`, `token_uri`, `backing_uri`):
+
+```json
+{"op":"google_user.import","admin_password":"***","params":{"vault":"Google","title":"kevin-gmail","client_json":"{\"installed\":{...}}","refresh_token":"...","scopes":["https://www.googleapis.com/auth/gmail.readonly"]}}
+```
+
+`client_json` must carry `installed.client_id`, `installed.client_secret` and `token_uri == https://oauth2.googleapis.com/token`. The CLI reads both secrets from stdin only.
+
+A `google_user_oauth` capability has the same fields as `google_service_account` (`scopes`, `hosts`, `methods`, `path_prefixes`, `timeout_seconds`) with `backing_uri` ending in `/google_user_grant`; `scopes` must be a subset of the stored grant, and there are no `response_secret_*` fields. `path` may carry a query string, and the exact path and query, `host` and `body_sha256` are bound into the `ad1_` digest. `access.pending` returns a plain-English `summary` (`DANGEROUS ...` for write scopes or non-GET methods). Invoke results are Google's response with `access_token`, `refresh_token` and `id_token` fields replaced by `<concealed by passd>`.
+
 ## Legacy exact-secret RPCs
 
 The following v0.2 RPCs remain available for migration/backward compatibility:

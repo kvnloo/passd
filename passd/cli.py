@@ -10,6 +10,7 @@ from pathlib import Path
 from .client import PassdClient, RpcError
 from .config import Config, default_data_dir
 from .db import connect
+from . import google_user
 from .errors import PassdError
 from .proton_import import import_export
 from .server import serve
@@ -27,6 +28,11 @@ def password_from_env(*, confirm: bool = False, prompt: str = "Master password: 
         if first != second:
             raise ValueError("passwords do not match")
     return first
+
+
+def read_google_user_stdin() -> tuple[dict, str]:
+    """Client JSON + refresh token, from STDIN only (never argv)."""
+    return google_user.parse_import_stdin(sys.stdin.read(google_user.MAX_IMPORT_STDIN + 1))
 
 
 def agent_token(args) -> str | None:
@@ -101,6 +107,17 @@ def build_parser() -> argparse.ArgumentParser:
     gi.add_argument("--title", required=True)
     gi.add_argument("--key-file", type=Path, required=True, help="service-account JSON key file (delete it after import)")
     gi.add_argument("--note", default="")
+    gu = ins.add_parser("import-google-user", help="admin: store a Google OAuth Desktop client + refresh token (read from STDIN: client JSON, then the refresh token)")
+    gu.add_argument("--vault", required=True)
+    gu.add_argument("--title", required=True)
+    gu.add_argument("--scopes", required=True, help="space/comma separated OAuth scopes the refresh token was granted")
+    gu.add_argument("--note", default="")
+    gl = ins.add_parser("google-user-login", help="admin: OAuth loopback login on this host; client JSON on STDIN, prints only the consent URL")
+    gl.add_argument("--vault", required=True)
+    gl.add_argument("--title", required=True)
+    gl.add_argument("--scopes", required=True, help="space/comma separated OAuth scopes to request")
+    gl.add_argument("--timeout", type=float, default=300.0)
+    gl.add_argument("--note", default="")
     vw = ins.add_parser("view")
     vw.add_argument("uri")
     vw.add_argument("--agent-token")
@@ -155,6 +172,15 @@ def build_parser() -> argparse.ArgumentParser:
     gs.add_argument("--reveal-response-secrets", action="store_true", help="store minted secrets AND return them to the agent")
     gs.add_argument("--response-secret-vault", help="vault for minted secrets (default: backing vault)")
     gs.add_argument("--timeout", type=float, default=20.0)
+    gu = cps.add_parser("put-google-user", help="admin: create/update a Google user-OAuth capability (access tokens minted in custody)")
+    gu.add_argument("capability_id")
+    gu.add_argument("--description", default="")
+    gu.add_argument("--backing-uri", required=True, help="admin-only pass://VAULT/ITEM/google_user_grant selector")
+    gu.add_argument("--scope", action="append", default=[], help="OAuth scope; must be within the stored grant; repeatable")
+    gu.add_argument("--host", action="append", default=[], help="allowed *.googleapis.com host; repeatable")
+    gu.add_argument("--method", action="append", default=[], help="allowed HTTP method; repeatable (default GET)")
+    gu.add_argument("--path-prefix", action="append", default=[], help="allowed path prefix; repeatable")
+    gu.add_argument("--timeout", type=float, default=20.0)
     cr = cps.add_parser("request", help="agent: request a short-lived lease for one exact capability invocation")
     cr.add_argument("capability_id")
     cr.add_argument("--method", default="POST")
@@ -284,6 +310,31 @@ def main(argv=None) -> int:
                 if password is None: password = getpass.getpass("Secret password/API key: ")
                 fields["password"] = password
                 output(client.call("item.put", {"vault": args.vault, "title": args.title, "type": "login", "fields": fields, "urls": args.url, "note": args.note}, admin_password=password_from_env()))
+            elif args.item_command == "import-google-user":
+                client_data, refresh = read_google_user_stdin()
+                output(client.call("google_user.import", {
+                    "vault": args.vault, "title": args.title, "client_json": json.dumps({"installed": client_data}),
+                    "refresh_token": refresh, "scopes": args.scopes.replace(",", " ").split(), "note": args.note,
+                }, admin_password=password_from_env()))
+            elif args.item_command == "google-user-login":
+                text = sys.stdin.read(google_user.MAX_IMPORT_STDIN + 1)
+                if len(text) > google_user.MAX_IMPORT_STDIN:
+                    raise ValueError("stdin intake is too large")
+                try:
+                    raw_client = json.loads(text)
+                except json.JSONDecodeError:
+                    raise ValueError("stdin must be the OAuth client JSON") from None
+                client_data = google_user.parse_client_json(raw_client)
+                scopes = args.scopes.replace(",", " ").split()
+                admin = password_from_env()
+                refresh, granted = google_user.run_login(
+                    client_data, scopes, timeout=args.timeout,
+                    emit_url=lambda url: print("Open this URL to approve access:\n" + url, flush=True),
+                )
+                output(client.call("google_user.import", {
+                    "vault": args.vault, "title": args.title, "client_json": json.dumps({"installed": client_data}),
+                    "refresh_token": refresh, "scopes": granted, "note": args.note,
+                }, admin_password=admin))
             elif args.item_command == "import-google-sa":
                 key_json = args.key_file.expanduser().read_text()
                 output(client.call("google_sa.import", {"vault": args.vault, "title": args.title, "key_json": key_json, "note": args.note}, admin_password=password_from_env()))
@@ -328,6 +379,18 @@ def main(argv=None) -> int:
                 if args.port is not None:
                     params["port"] = args.port
                 output(client.call("capability.put", params, admin_password=password_from_env()))
+            elif args.capability_command == "put-google-user":
+                output(client.call("capability.put", {
+                    "id": args.capability_id,
+                    "description": args.description,
+                    "kind": "google_user_oauth",
+                    "backing_uri": args.backing_uri,
+                    "scopes": args.scope,
+                    "hosts": args.host,
+                    "methods": args.method or ["GET"],
+                    "path_prefixes": args.path_prefix,
+                    "timeout_seconds": args.timeout,
+                }, admin_password=password_from_env()))
             elif args.capability_command == "put-google-sa":
                 params = {
                     "id": args.capability_id,

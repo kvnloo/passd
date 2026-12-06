@@ -19,7 +19,7 @@ from .config import Config
 from .crypto import open_json, open_sealed, random_key, seal, seal_json
 from .db import connect
 from .errors import AuthError, Conflict, NotFound, PermissionDenied, ValidationError
-from . import google_sa
+from . import google_sa, google_user
 from .refs import parse_pass_ref
 
 MAX_REASON_LENGTH = 300
@@ -27,7 +27,8 @@ MAX_ACCESS_TTL = 24 * 3600
 MAX_ACCESS_USES = 100
 MAX_PENDING_PER_AGENT = 32
 DEFAULT_ACCESS_TTL = 5 * 60
-CAPABILITY_KINDS = {"http_secret", "google_service_account"}
+CAPABILITY_KINDS = {"http_secret", "google_service_account", "google_user_oauth"}
+GOOGLE_KINDS = {"google_service_account", "google_user_oauth"}
 GOOGLE_SA_FIELD = "service_account_json"
 MAX_CAPABILITY_BODY = 256 * 1024
 
@@ -121,7 +122,9 @@ class PassdService:
         return open_sealed(vault_key, row["wrapped_key"], aad=f"passd/item/{row['id']}/key".encode())
 
     def _item_payload(self, row) -> dict:
-        vrow = self.db.execute("SELECT * FROM vaults WHERE id=?", (row["vault_id"],)).fetchone()
+        # One sqlite connection is shared by all handler threads: serialize reads.
+        with self._db_lock:
+            vrow = self.db.execute("SELECT * FROM vaults WHERE id=?", (row["vault_id"],)).fetchone()
         if not vrow:
             raise NotFound("item's vault no longer exists")
         vkey = self._vault_key(vrow)
@@ -335,8 +338,8 @@ class PassdService:
         _, _, field = parse_pass_ref(backing_uri)
         if not field:
             raise ValidationError("capability backing_uri must name one exact field")
-        if kind == "google_service_account":
-            return self._normalize_google_definition(raw, capability_id, description, backing_uri)
+        if kind in GOOGLE_KINDS:
+            return self._normalize_google_definition(raw, capability_id, description, backing_uri, kind)
 
         scheme = str(raw.get("scheme") or "https").strip().lower()
         if scheme not in {"http", "https"}:
@@ -401,7 +404,7 @@ class PassdService:
             raise ValidationError("capability path_prefix is too long")
         return path_prefix
 
-    def _normalize_google_definition(self, raw: dict, capability_id: str, description: str, backing_uri: str) -> dict:
+    def _normalize_google_definition(self, raw: dict, capability_id: str, description: str, backing_uri: str, kind: str = "google_service_account") -> dict:
         hosts = raw.get("hosts")
         if hosts is None and raw.get("host"):
             hosts = [raw["host"]]
@@ -409,7 +412,7 @@ class PassdService:
             hosts = [hosts]
         hosts = sorted({google_sa.normalize_google_host(h) for h in (hosts or [])})
         if not hosts:
-            raise ValidationError("google_service_account capabilities require at least one host")
+            raise ValidationError(f"{kind} capabilities require at least one host")
         methods = sorted({str(m).strip().upper() for m in (raw.get("methods") or [])})
         allowed_methods = {"GET", "POST", "PUT", "PATCH", "DELETE"}
         if not methods or not set(methods) <= allowed_methods:
@@ -421,13 +424,31 @@ class PassdService:
             prefixes = [prefixes]
         prefixes = sorted({self._normalize_path_prefix(p) for p in (prefixes or [])})
         if not prefixes:
-            raise ValidationError("google_service_account capabilities require at least one path prefix")
+            raise ValidationError(f"{kind} capabilities require at least one path prefix")
         if "/" in prefixes:
-            raise ValidationError("google_service_account path prefixes must be narrower than /")
+            raise ValidationError(f"{kind} path prefixes must be narrower than /")
         scopes = google_sa.normalize_scopes(raw.get("scopes"))
         timeout_seconds = float(raw.get("timeout_seconds", 20.0))
         if timeout_seconds <= 0 or timeout_seconds > 60:
             raise ValidationError("capability timeout_seconds must be >0 and <=60")
+        if kind == "google_user_oauth":
+            # Responses are returned as-is (that is the point); only token
+            # fields are redacted. There is no minted-secret custody.
+            item_row, field = self.resolve_item_ref(backing_uri)
+            grant = google_user.parse_grant(self._extract_field(self._item_payload(item_row), field))
+            google_user.require_scope_subset(scopes, grant)
+            return {
+                "id": capability_id,
+                "description": description,
+                "kind": kind,
+                "backing_uri": backing_uri,
+                "scheme": "https",
+                "hosts": hosts,
+                "methods": methods,
+                "path_prefixes": prefixes,
+                "scopes": scopes,
+                "timeout_seconds": timeout_seconds,
+            }
         fields = google_sa.normalize_response_secret_fields(raw.get("response_secret_fields"))
         reveal = raw.get("response_secret_reveal", False)
         if not isinstance(reveal, bool):
@@ -458,6 +479,18 @@ class PassdService:
 
     def _public_capability(self, row) -> dict:
         definition = self._capability_payload(row)
+        if definition["kind"] == "google_user_oauth":
+            return {
+                "id": row["id"],
+                "version": row["version"],
+                "kind": definition["kind"],
+                "description": definition.get("description", ""),
+                "target_hosts": list(definition["hosts"]),
+                "methods": list(definition["methods"]),
+                "path_prefixes": list(definition["path_prefixes"]),
+                "scopes": list(definition["scopes"]),
+                "binds_body": True,
+            }
         if definition["kind"] == "google_service_account":
             return {
                 "id": row["id"],
@@ -505,7 +538,8 @@ class PassdService:
         return self._public_capability(row)
 
     def get_capability_row(self, capability_id: str):
-        row = self.db.execute("SELECT * FROM capabilities WHERE id=?", (str(capability_id).strip().lower(),)).fetchone()
+        with self._db_lock:
+            row = self.db.execute("SELECT * FROM capabilities WHERE id=?", (str(capability_id).strip().lower(),)).fetchone()
         if not row:
             raise NotFound(f"capability not found: {capability_id}")
         return row
@@ -535,7 +569,11 @@ class PassdService:
         if not path.startswith("/") or path.startswith("//") or any(c in path for c in "\r\n"):
             raise ValidationError("capability path must be one absolute path")
         parsed = urllib.parse.urlsplit(path)
-        if parsed.scheme or parsed.netloc or parsed.query or parsed.fragment:
+        # google_user_oauth binds the exact query string (e.g. a Gmail search).
+        user_query = definition["kind"] == "google_user_oauth"
+        if user_query:
+            path = google_user.normalize_request_target(path)
+        if parsed.scheme or parsed.netloc or (parsed.query and not user_query) or parsed.fragment:
             raise ValidationError("capability path must not contain scheme, authority, query, or fragment")
         decoded = urllib.parse.unquote(parsed.path)
         if any(part == ".." for part in decoded.split("/")):
@@ -543,10 +581,10 @@ class PassdService:
         prefixes = definition.get("path_prefixes") or [definition["path_prefix"]]
         if not any(self._path_in_capability(decoded, urllib.parse.unquote(p)) for p in prefixes):
             raise PermissionDenied("requested path exceeds capability contract")
-        return method, parsed.path
+        return method, (path if user_query else parsed.path)
 
     def _capability_host(self, definition: dict, host: str | None) -> str:
-        if definition["kind"] == "google_service_account":
+        if definition["kind"] in GOOGLE_KINDS:
             hosts = list(definition["hosts"])
             if not host:
                 if len(hosts) != 1:
@@ -776,8 +814,8 @@ class PassdService:
             "requested_ttl": ttl_seconds,
             "requested_uses": max_uses,
         }
-        if definition["kind"] == "google_service_account":
-            # Google admin calls are body-bound: the human approves this exact
+        if definition["kind"] in GOOGLE_KINDS:
+            # Google calls are body-bound: the human approves this exact
             # request body (by hash) and sees a sudo-style summary of it.
             if body is not None and not isinstance(body, str):
                 raise ValidationError("capability body must be a string")
@@ -788,7 +826,11 @@ class PassdService:
                 "url": f"https://{target_host}{path}",
                 "body_sha256": google_sa.body_sha256(body),
                 "body_preview": google_sa.body_preview(body),
-                "summary": google_sa.summarize_request(target_host, method, path, body),
+                "summary": (
+                    google_user.summarize_user_request(target_host, method, path, body, list(definition["scopes"]))
+                    if definition["kind"] == "google_user_oauth"
+                    else google_sa.summarize_request(target_host, method, path, body)
+                ),
             })
         ts = now()
         with self._db_lock:
@@ -960,6 +1002,8 @@ class PassdService:
                 backing_value = self._extract_field(self._item_payload(item_row), field)
                 if definition["kind"] == "google_service_account":
                     google_sa.parse_service_account_key(backing_value)
+                elif definition["kind"] == "google_user_oauth":
+                    google_user.require_scope_subset(list(definition["scopes"]), google_user.parse_grant(backing_value))
                 payload["approved_credential_version"] = self._credential_version(item_row, field)
                 payload["approved_capability_version"] = cap_row["version"]
                 audit_detail = {
@@ -1142,7 +1186,7 @@ class PassdService:
         ceiling = json.loads(agent["allowed_hosts_json"])
         if ceiling and not self._host_allowed(target_host, ceiling):
             raise PermissionDenied("capability target exceeds this agent API key's host ceiling")
-        body_bound = definition["kind"] == "google_service_account"
+        body_bound = definition["kind"] in GOOGLE_KINDS
         body_hash = google_sa.body_sha256(body) if body_bound else None
 
         ts = now()
@@ -1368,6 +1412,8 @@ class PassdService:
         grant, cap_row, definition, item_row, field, item_payload = self._consume_capability_grant(
             agent, capability_id, method, path, reason, host=host, body=body
         )
+        if definition["kind"] == "google_user_oauth":
+            return self._invoke_google_user(agent, grant, cap_row, definition, item_row, field, item_payload, method, path, body, reason)
         if definition["kind"] == "google_service_account":
             return self._invoke_google(agent, grant, cap_row, definition, item_row, field, item_payload, method, path, body, reason)
         secret_value = self._extract_field(item_payload, field)
@@ -1438,6 +1484,98 @@ class PassdService:
             "backing_uri": self._pass_uri(vault_name, title, GOOGLE_SA_FIELD),
             **google_sa.public_key_summary(data),
         }
+
+    # ---------- Google user-OAuth custody ----------
+    def import_google_user(self, vault_ref: str, title: str, client_json, refresh_token: str, scopes, *, note: str = "") -> dict:
+        """Validate and store an OAuth Desktop client + refresh token. Metadata only."""
+        client = google_user.parse_client_json(client_json)
+        grant = google_user.build_grant(client, refresh_token, scopes)
+        with self._db_lock:
+            vrow = self.find_vault(vault_ref)
+            source = {"kind": "google_user_oauth", "id": f"{vrow['id']}/{title.strip()}"}
+            for other in self.db.execute("SELECT * FROM items WHERE vault_id=?", (vrow["id"],)):
+                if other["source_id"] != source["id"] and self._item_payload(other).get("title") == title.strip():
+                    raise Conflict(f"an unrelated item titled {title!r} already exists in this vault")
+            item = self.put_item(
+                vrow["id"], title, {google_user.GRANT_FIELD: json_dumps(grant)},
+                item_type=google_user.ITEM_TYPE, note=note, source=source,
+            )
+        vault_name = self._vault_payload(vrow).get("name") or vrow["id"]
+        return {
+            "id": item["id"],
+            "vault_id": item["vault_id"],
+            "title": item["title"],
+            "backing_uri": self._pass_uri(vault_name, title, google_user.GRANT_FIELD),
+            **google_user.public_grant_summary(grant),
+        }
+
+    def _google_user_fetch_token(self, grant_data: dict, scopes: list[str], timeout: float) -> tuple[str, int]:
+        token_uri = grant_data["token_uri"]
+        if token_uri != google_sa.GOOGLE_TOKEN_URI:
+            raise PermissionDenied("OAuth client token_uri is not the Google OAuth endpoint")
+        self._validate_target(token_uri, agent=None)
+        req = urllib.request.Request(
+            token_uri,
+            data=google_user.refresh_request_body(grant_data, scopes),
+            headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with self._http_opener.open(req, timeout=timeout) as resp:
+                return google_sa.parse_token_response(resp.status, resp.read(google_sa.MAX_TOKEN_RESPONSE + 1))
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            return google_sa.parse_token_response(exc.code, b"")
+        except urllib.error.URLError:
+            raise PermissionDenied("Google token exchange failed: network error") from None
+
+    def _google_user_access_token(self, grant, definition: dict, grant_data: dict, credential_ver: str) -> str:
+        cache_key = (grant["id"], definition["id"], credential_ver, tuple(definition["scopes"]))
+        with self._google_lock:
+            token = self._google_tokens.get(cache_key)
+            if token:
+                return token
+            token, expires_in = self._google_user_fetch_token(grant_data, list(definition["scopes"]), float(definition.get("timeout_seconds", 20.0)))
+            lease_left = int(grant["expires_at"] or 0) - now()
+            self._google_tokens.put(cache_key, token, min(expires_in, lease_left))
+            return token
+
+    def _invoke_google_user(self, agent, grant, cap_row, definition, item_row, field, item_payload, method, path, body, reason) -> dict:
+        grant_data = google_user.parse_grant(self._extract_field(item_payload, field))
+        google_user.require_scope_subset(list(definition["scopes"]), grant_data)
+        method, path = self._validate_capability_invocation(definition, method, path)
+        payload = self._access_payload(grant)
+        host = payload["host"]
+        url = f"https://{host}{path}"
+        self._validate_target(url, agent=agent)
+        token = self._google_user_access_token(grant, definition, grant_data, payload.get("approved_credential_version") or "")
+        headers = {"Authorization": "Bearer " + token, "Accept": "application/json"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        result = self._execute_http(
+            url, method=method, headers=headers, body=body, secret_text=token,
+            timeout=float(definition.get("timeout_seconds", 20.0)),
+        )
+        if int(grant["uses"]) + 1 >= int(grant["max_uses"]):
+            with self._google_lock:
+                self._google_tokens.drop_lease(grant["id"])
+        literals = [token, grant_data["refresh_token"], grant_data["client_secret"]]
+        result["body"] = google_user.scrub_response_text(result["body"], literals)
+        result["headers"] = {k: google_user.scrub_response_text(v, literals) for k, v in result["headers"].items()}
+        result["headers"].pop("Content-Length", None)
+        result["headers"].pop("content-length", None)
+        self.audit(
+            agent["id"], "capability.invoke", item_row, host, reason, True,
+            {
+                "request_id": grant["id"],
+                "capability_id": cap_row["id"],
+                "capability_version": cap_row["version"],
+                "method": method,
+                "path": path.split("?", 1)[0],
+                "status": result["status"],
+            },
+        )
+        return result
 
     @staticmethod
     def _pass_uri(vault: str, item: str, field: str) -> str:
@@ -1678,6 +1816,9 @@ class PassdService:
                 reason=reason,
                 host=p.get("host"),
             )
+        if op == "google_user.import":
+            self.verify_admin_password(admin)
+            return self.import_google_user(p["vault"], p["title"], p["client_json"], p["refresh_token"], p["scopes"], note=p.get("note", ""))
         if op == "google_sa.import":
             self.verify_admin_password(admin)
             return self.import_google_service_account(p["vault"], p["title"], p["key_json"], note=p.get("note", ""))
