@@ -252,6 +252,25 @@ Differences from `http_secret`:
 
 The full GCP role list, the three recommended capabilities and the approval walkthrough are in [examples/google-minter.md](examples/google-minter.md).
 
+## Google user-OAuth capabilities (`google_user_oauth`)
+
+For Gmail and other user-scoped Google APIs, passd holds an OAuth **Desktop** client JSON plus a refresh token and mints access tokens inside custody. Agents never see the refresh token, the client secret or the access token, and every call needs a human-approved lease.
+
+```bash
+# Secrets come from STDIN only: client JSON first, then the refresh token. No argv secrets.
+{ cat client_secret.json; echo; cat refresh-token.txt; } | passd item import-google-user --vault Google --title kevin-gmail --scopes https://www.googleapis.com/auth/gmail.readonly
+# or let passd run the loopback login (PKCE, 127.0.0.1 random port); it prints only the consent URL
+passd item google-user-login --vault Google --title kevin-gmail --scopes https://www.googleapis.com/auth/gmail.readonly < client_secret.json
+passd capability put-google-user gmail.readonly.search \
+  --backing-uri 'pass://Google/kevin-gmail/google_user_grant' \
+  --scope https://www.googleapis.com/auth/gmail.readonly \
+  --host gmail.googleapis.com --method GET --path-prefix /gmail/v1/users/me/messages
+```
+
+passd exchanges the refresh token at `https://oauth2.googleapis.com/token` (the only endpoint it accepts), asking only for the capability's scopes, which must be a subset of the stored grant's. The access token is cached in memory per lease and evicted at the earlier of token expiry minus 60s and lease expiry, and on revoke, exhaustion or stale.
+
+Differences from `google_service_account`: the exact query string (for example a Gmail search) is bound into the lease; responses are returned as-is, but any `access_token`/`refresh_token`/`id_token` field is redacted; there is no minted-secret custody. `access pending` shows a plain-English `summary` such as `read Gmail: search "from:example.com" (metadata)`; anything using `gmail.send`/`gmail.modify`-style scopes, or a non-GET method, reads as `DANGEROUS`. See [examples/gmail-reader.md](examples/gmail-reader.md).
+
 ## Legacy compatibility
 
 v0.2 exact-selector APIs remain available for migration/tests:
