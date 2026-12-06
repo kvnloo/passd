@@ -5,7 +5,7 @@ import json
 import tempfile
 import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from passd.client import PassdClient, RpcError
@@ -17,11 +17,20 @@ MASTER = "correct horse battery staple"
 SECRET = "sk-capability-secret"
 
 
+class _Server(ThreadingHTTPServer):
+    # Default listen backlog (5) resets bursts of concurrent clients on macOS.
+    request_queue_size = 128
+    daemon_threads = True
+
+
 class CapabilityHandler(BaseHTTPRequestHandler):
     hits = 0
 
     def do_POST(self):
         type(self).hits += 1
+        # Drain the request body: closing with unread bytes makes macOS send RST
+        # before the client reads the response.
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
         auth = self.headers.get("Authorization")
         content_type = self.headers.get("Content-Type")
         if auth != f"Bearer {SECRET}" or content_type != "application/json":
@@ -62,7 +71,7 @@ class CapabilityModelTest(unittest.TestCase):
         )
         self.token = self.agent["token"]
 
-        self.http = HTTPServer(("127.0.0.1", 0), CapabilityHandler)
+        self.http = _Server(("127.0.0.1", 0), CapabilityHandler)
         self.http_thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.http_thread.start()
         self.port = self.http.server_port
@@ -192,7 +201,7 @@ class CapabilityModelTest(unittest.TestCase):
                 )
                 result = "ok"
             except RpcError as exc:
-                result = exc.code
+                result = exc.code if exc.code != "internal_error" else f"internal_error:{exc}"
             with lock:
                 outcomes.append(result)
 
