@@ -250,7 +250,7 @@ Differences from `http_secret`:
 - **Several hosts and path prefixes** per capability. Hosts must be `*.googleapis.com`. Pass `--host` on request/invoke when there is more than one.
 - **Response hygiene.** Fields named in `response_secret_fields` (default `keyString`, `privateKeyData`) are moved into custody as new items. In the agent response they become `passd-redacted:pass://VAULT/itm_…/FIELD`, and the references are listed in `custody_refs` and in the audit log. If the provider returns a non-JSON body, passd withholds it. `--reveal-response-secrets` returns the values as well; the default is redact + store.
 
-The full GCP role list, the three recommended capabilities and the approval walkthrough are in [examples/google-minter.md](examples/google-minter.md).
+The full GCP role list, the three recommended capabilities and the approval walkthrough are in [examples/google-minter-sa-key.md](examples/google-minter-sa-key.md).
 
 ## Google user-OAuth capabilities (`google_user_oauth`)
 
@@ -281,6 +281,16 @@ v0.2 exact-selector APIs remain available for migration/tests:
 - optional `metadata.read`, `secret.use`, `secret.reveal` machine scopes.
 
 They are not the recommended AI-native interface. A default v0.3 agent lacks those scopes.
+
+## One Google master, everything else minted (`--role master`, `--mint`)
+
+Instead of a service-account key, keep **one** Google master in custody: your own `google_user_oauth` grant, logged in once with `passd item google-user-login --role master --scopes cloud-platform,gmail.readonly,userinfo.email`. The master is never usable for a raw API call. A capability backed by it must declare a mint mode, and passd refuses `--mint none` on a master:
+
+- `downscope`: refresh the master with a narrower `scope` (never cloud-platform). Used for Gmail, which service accounts cannot reach.
+- `impersonate`: the master's cloud-platform token is sent only to `oauth2.googleapis.com` and `iamcredentials.googleapis.com`, to mint a child token for a declared service account (`--target-service-account`) with exactly the capability's scopes and `lifetime <= lease TTL <= 1h`. cloud-platform for a child needs `--allow-broad-scope` and reads as BROAD on the approval card.
+- `mint_api_key` / `mint_sa_key`: create a restricted API key (`restrictions.apiTargets` required) or, with `--allow-sa-key`, a service-account key. Both need `--key-ttl`; the key goes to custody and `passd mint sweep` deletes it at Google and in custody when it expires.
+
+Child tokens are in-memory, per-lease, and evicted with the lease like the other Google kinds. Every mint is audited (mode, scopes, target SA, lifetime, key id, expiry; never values). Full guide: [examples/google-minter.md](examples/google-minter.md); the earlier SA-key guide is [examples/google-minter-sa-key.md](examples/google-minter-sa-key.md).
 
 ## Authority kernel alignment
 

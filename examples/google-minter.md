@@ -1,176 +1,145 @@
-# Google credential minter: every new Google key is a sudo prompt
+# One Google master, everything else minted on demand
 
-Goal: agents can create the Google credentials they need (API keys, enabled
-APIs, service-account keys) without ever holding a Google admin credential.
-Each call is a passd capability request that a human approves, like `sudo`.
+Goal: **one master credential for Google, nothing else long-lived.** Every other
+credential is minted when an approved lease needs it, with the smallest scope
+that does the job, and dies with the lease (tokens) or on a timer passd enforces
+(API keys, SA keys).
+
+**No service-account private key exists anywhere in this design.** The master is
+Kevin's own OAuth refresh token (the `google_user_oauth` grant), held in custody.
+Service accounts are only *identities that Kevin's user may impersonate*; they
+never have a key file unless you explicitly opt in to `mint_sa_key` (flagged,
+TTL-bound, auto-deleted).
 
 ```
-agent ──capability.request──▶ passd (pending: "create API key 'yt' restricted to youtube.googleapis.com in project X")
-human ──access approve──────▶ passd (lease: exact host/method/path/body hash, TTL, use budget)
-agent ──capability.invoke───▶ passd ── JWT(RS256, SA key) ─▶ oauth2.googleapis.com/token
-                                     ── Bearer <token> ────▶ apikeys.googleapis.com
-                              passd ◀── {"keyString": "AIza..."}   (moved into custody)
-agent ◀── {"keyString": "passd-redacted:pass://Google/itm_.../keyString"}
+agent ──request──► passd ──(human approves exact call)──► lease
+                     │
+   master refresh token (custody, role: master, never usable raw)
+                     │
+   ┌─ downscope ─────┴─► oauth2 token endpoint, scope=<subset>        ─► Gmail etc.
+   ├─ impersonate ───────► master token ─► iamcredentials generateAccessToken
+   │                        (sa, scopes, lifetime<=lease<=1h)         ─► child token ─► API host
+   ├─ mint_api_key ──────► impersonated minter token ─► apikeys v2 create (apiTargets REQUIRED)
+   │                        keyString -> custody, expires_at recorded; `passd mint sweep` deletes it
+   └─ mint_sa_key ───────► (opt-in) iam keys.create, same custody + sweep
 ```
 
-The service-account private key, the OAuth access token, and (by default) any
-minted secret stay inside the passd custody process.
+## Why Gmail is a downscoped user token, not a service account
 
-## 1. One-time GCP setup (human, Cloud Console or gcloud)
+A personal `gmail.com` mailbox cannot be reached by a service account: there is no
+mailbox for it to own, and domain-wide delegation exists only in Google Workspace.
+So Gmail (and other consumer data) can only ever be read with a *user* token. The
+best available shape is: one user grant, refreshed with a narrower `scope`
+(`downscope`) per capability. Cloud work (APIs, key management) goes the other
+way: through service-account impersonation, which can be scoped per purpose and
+holds no key.
 
-1. Create a dedicated project for minting, e.g. `kvn-credential-minter`. Do
-   not reuse a project that runs workloads.
-2. Create a service account `credential-minter@<project>.iam.gserviceaccount.com`.
-3. Grant it **project-scoped** roles only, on the project(s) it may mint in:
+## One-time human setup
 
-   | Role | ID | Why |
-   | --- | --- | --- |
-   | Service Usage Admin | `roles/serviceusage.serviceUsageAdmin` | enable/disable APIs |
-   | API Keys Admin | `roles/serviceusage.apiKeysAdmin` | create/restrict/read API keys |
-   | Service Account Admin | `roles/iam.serviceAccountAdmin` | create service accounts |
-   | Service Account Key Admin | `roles/iam.serviceAccountKeyAdmin` | create service-account keys |
+1. **Project.** Create a GCP project (`gcloud projects create proj-example-1`).
+   Enable `iamcredentials.googleapis.com`, `apikeys.googleapis.com`,
+   `serviceusage.googleapis.com`, and the APIs you will use.
+2. **Per-purpose service accounts, narrow roles each.** Examples:
+   ```
+   gcloud iam service-accounts create minter    --project proj-example-1
+   gcloud iam service-accounts create yt-reader --project proj-example-1
+   # minter: can create/delete API keys and enable services, nothing else
+   gcloud projects add-iam-policy-binding proj-example-1 \
+     --member serviceAccount:minter@proj-example-1.iam.gserviceaccount.com --role roles/serviceusage.apiKeysAdmin
+   gcloud projects add-iam-policy-binding proj-example-1 \
+     --member serviceAccount:minter@proj-example-1.iam.gserviceaccount.com --role roles/serviceusage.serviceUsageAdmin
+   # yt-reader: whatever the YouTube-read job needs, no more
+   ```
+   Never `Owner`, `Editor` or `projectIamAdmin`.
+   (There is intentionally no `gmail` service account; see above.)
+3. **Let your user impersonate those SAs, and only those.** Per-SA, not
+   project-wide:
+   ```
+   for SA in minter yt-reader; do
+     gcloud iam service-accounts add-iam-policy-binding $SA@proj-example-1.iam.gserviceaccount.com \
+       --member user:YOU@example.com --role roles/iam.serviceAccountTokenCreator
+   done
+   ```
+4. **Log in once, as the master.** Create an OAuth *Desktop* client in the project,
+   then (client JSON on stdin, passd prints only the consent URL):
+   ```
+   passd item google-user-login --vault Google --title master --role master \
+     --scopes https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/gmail.readonly,https://www.googleapis.com/auth/userinfo.email \
+     < client_secret.json
+   ```
+   `--role master` makes passd refuse to use this item for any raw call.
 
-   Do not grant Owner/Editor, org-level, or `roles/resourcemanager.projectIamAdmin`
-   (that would let an approved call grant itself more power).
-4. Enable on the minter project: `apikeys.googleapis.com`,
-   `serviceusage.googleapis.com`, `iam.googleapis.com`,
-   `cloudresourcemanager.googleapis.com`.
-5. Create one JSON key for `credential-minter`, import it, then delete the file:
+That is the only credential Kevin ever creates. Everything below is a capability
+definition (admin) plus an approval (human), per use.
 
-```bash
-passd vault create Google
-passd item import-google-sa --vault Google --title credential-minter --key-file ~/Downloads/minter.json
-shred -u ~/Downloads/minter.json   # or rm -P on macOS
+## Capabilities
+
+Every capability backed by the master **must** declare `--mint`; omitting it (or
+`none`) on a master-backed item is refused at define, approve and invoke time.
+
+```
+M=pass://Google/master/google_user_grant
+
+# Gmail: master refreshed down to gmail.readonly only (cloud-platform is refused here)
+passd capability put-google-user gmail.readonly.search --backing-uri $M --mint downscope \
+  --scope https://www.googleapis.com/auth/gmail.readonly \
+  --host gmail.googleapis.com --method GET --path-prefix /gmail/v1/users/me/messages
+
+# YouTube read: 1h-max token for the yt-reader SA, scope youtube.readonly, only that host
+passd capability put-google-user yt.read --backing-uri $M --mint impersonate \
+  --target-service-account yt-reader@proj-example-1.iam.gserviceaccount.com \
+  --scope https://www.googleapis.com/auth/youtube.readonly \
+  --host youtube.googleapis.com --method GET --path-prefix /youtube/v3/
+
+# Restricted API keys that passd deletes for you after 7 days
+passd capability put-google-user gcp.apikeys.mint --backing-uri $M --mint mint_api_key \
+  --target-service-account minter@proj-example-1.iam.gserviceaccount.com \
+  --scope https://www.googleapis.com/auth/cloud-platform --allow-broad-scope --key-ttl 7d \
+  --host apikeys.googleapis.com --method GET --method POST \
+  --path-prefix /v2/projects/ --path-prefix /v2/operations/
 ```
 
-Import validates `type=service_account`, `client_email`, an RSA (>=2048)
-`private_key`, and `token_uri == https://oauth2.googleapis.com/token`; it
-returns only metadata (email, key id) and the backing URI
-`pass://Google/credential-minter/service_account_json`.
+Rules passd enforces:
 
-## 2. The three recommended capabilities (admin)
+| mode | what it does | refuses |
+|---|---|---|
+| `downscope` | refresh the master with a subset `scope` | cloud-platform; scopes outside the master grant |
+| `impersonate` | master token (only ever sent to oauth2 + iamcredentials) → `generateAccessToken` for the SA with the capability's scopes and `lifetime <= lease TTL` (max 3600s); the child token goes to the capability's host/path only | SA not ending in `.iam.gserviceaccount.com`; `cloud-platform` unless `--allow-broad-scope` (shown as BROAD) |
+| `mint_api_key` | creates an API key; `keyString` goes to custody (redacted from the response), `expires_at` recorded | a body without `restrictions.apiTargets`; missing or out-of-range `--key-ttl` (60s to 30d) |
+| `mint_sa_key` | creates an SA JSON key into custody (opt-in) | without `--allow-sa-key` and a `--key-ttl` |
 
-Replace `PID` with the project the agent may mint in.
+## Approval card (`passd access pending`)
 
-```bash
-SA='pass://Google/credential-minter/service_account_json'
-CP='https://www.googleapis.com/auth/cloud-platform'
-
-# API keys: create (POST), poll the long-running operation, read the key string.
-passd capability put-google-sa gcp.apikeys.create \
-  --description 'Create restricted API keys in PID' \
-  --backing-uri "$SA" --scope "$CP" \
-  --host apikeys.googleapis.com \
-  --method POST --method GET \
-  --path-prefix /v2/projects/PID/locations/global/keys \
-  --path-prefix /v2/operations \
-  --response-secret-field keyString
-
-# Enable APIs in PID.
-passd capability put-google-sa gcp.serviceusage.enable \
-  --description 'Enable Google APIs in PID' \
-  --backing-uri "$SA" --scope "$CP" \
-  --host serviceusage.googleapis.com \
-  --method POST \
-  --path-prefix /v1/projects/PID/services
-
-# Service-account keys in PID.
-passd capability put-google-sa gcp.iam.sakeys.create \
-  --description 'Create service-account keys in PID' \
-  --backing-uri "$SA" --scope "$CP" \
-  --host iam.googleapis.com \
-  --method POST \
-  --path-prefix /v1/projects/PID/serviceAccounts \
-  --response-secret-field privateKeyData
+```
+mint 1h token for sa yt-reader@proj-example-1 (scope youtube.readonly) → GET youtube.googleapis.com/youtube/v3/search?q=cats
+downscope master to gmail.readonly → read Gmail: search "from:vet.example.com" (metadata)
+mint API key 'youtube-data' restricted to youtube.googleapis.com, auto-delete in 7d via sa minter@proj-example-1 (scope BROAD cloud-platform)
+DANGEROUS (private key material): mint a NEW SA PRIVATE KEY for sa …, auto-delete in 1h (stored into passd custody) …
 ```
 
-Defaults: `--response-secret-field` defaults to `keyString` + `privateKeyData`;
-minted values are stored as new items in the backing vault (override with
-`--response-secret-vault`) and replaced in the agent's response by
-`passd-redacted:pass://VAULT/itm_.../FIELD`. `--reveal-response-secrets` stores
-**and** returns them (only use for capabilities whose outputs the agent must
-hold). Hosts must be `*.googleapis.com`; `oauth2.googleapis.com` is reserved for
-the token exchange and never receives agent traffic.
+The mint mode, scopes, target SA and token lifetime are part of the authority
+digest, so changing any of them invalidates an approval.
 
-## 3. Agent flow
+## Sweeping minted keys
 
-```bash
-export PASSD_AGENT_TOKEN='pda_...'
-export PASSD_AGENT_REASON='YouTube uploader needs a Data API key'
+passd records resource name, custody item and `expires_at` for every key it mints
+(never the key). Run this from cron/launchd; it is idempotent and a failed delete
+is retried on the next run:
 
-cat > key.json <<'EOF'
-{"displayName":"youtube-uploader","restrictions":{"apiTargets":[{"service":"youtube.googleapis.com"}]}}
-EOF
-
-passd capability request gcp.apikeys.create \
-  --method POST --path /v2/projects/PID/locations/global/keys \
-  --body-file key.json --expiration 5m --uses 1
+```
+passd mint list     # ids and expiry only
+passd mint sweep    # DELETE apikeys v2 / iam v1 key, then remove its custody item
 ```
 
-Google leases are **body-bound**: the lease stores the SHA-256 of the exact
-body, so invoke must send byte-identical content.
+Sweeping impersonates the capability's SA for 5 minutes, so the capability must
+still exist. Every mint and every sweep step is audited (mode, scopes, target SA,
+lifetime, key id, expiry; never token or key values).
 
-## 4. Human gate (the sudo prompt)
+## Legacy / fallback: the SA-key path (`google_service_account`)
 
-```bash
-passd access pending
-```
-
-shows, per request:
-
-```json
-{
-  "id": "req_...",
-  "agent_name": "hermes",
-  "capability_id": "gcp.apikeys.create",
-  "summary": "create API key 'youtube-uploader' restricted to youtube.googleapis.com in project PID",
-  "method": "POST",
-  "url": "https://apikeys.googleapis.com/v2/projects/PID/locations/global/keys",
-  "body_preview": "{\"displayName\":\"youtube-uploader\",...}",
-  "body_sha256": "…",
-  "reason": "YouTube uploader needs a Data API key",
-  "requested_ttl": 300, "requested_uses": 1,
-  "authority_digest": "ad1_…"
-}
-```
-
-A key without `apiTargets` is summarized as `UNRESTRICTED` and a
-service-account key request as `create a NEW PRIVATE KEY for service account …`
-so the dangerous cases read as dangerous. The summary is advisory; the binding
-authority is the exact host/method/path/body hash.
-
-```bash
-passd access approve req_... --uses 1 --expiration 2m
-# or
-passd access deny req_... --note 'use the existing key'
-```
-
-## 5. Invoke
-
-```bash
-passd capability invoke gcp.apikeys.create \
-  --method POST --path /v2/projects/PID/locations/global/keys --body-file key.json
-```
-
-`keys.create` returns a long-running operation. To fetch the key string the
-agent requests (and you approve) a second, separate call:
-
-```bash
-passd capability request gcp.apikeys.create --method GET \
-  --path /v2/projects/PID/locations/global/keys/KEY_ID/keyString
-```
-
-The response contains `"keyString": "passd-redacted:pass://Google/itm_…/keyString"`
-plus `custody_refs`. The agent can use the minted key through an `http_secret`
-capability you define over that reference, or request `secret.reveal` for it
-(another approval). Every call, including minted references, is in
-`passd agent monitor`.
-
-## Notes / limits
-
-- Query strings are not allowed in capability paths (passd-wide rule), so
-  `keys.create?keyId=…` is unavailable; Google assigns the key id.
-- The access token is cached in memory only, per lease, until the earlier of
-  token expiry (minus 60s) and lease expiry; it is dropped on revoke or when the
-  use budget is exhausted. Restarting passd forgets it.
-- Rotating the minter key (re-importing into the same item) stales all leases.
+The earlier design (`passd item import-google-sa` + `capability put-google-sa`)
+stores a `credential-minter` service-account JSON key and signs RS256 JWTs in
+custody. It still works and is unchanged, but a long-lived private key exists
+somewhere. Prefer the master design above; keep this for environments where a
+human cannot do the one-time OAuth login. The original guide is
+[google-minter-sa-key.md](google-minter-sa-key.md).
