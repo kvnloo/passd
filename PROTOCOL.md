@@ -195,6 +195,18 @@ Admin stores an OAuth Desktop client and refresh token (validated; returns metad
 
 A `google_user_oauth` capability has the same fields as `google_service_account` (`scopes`, `hosts`, `methods`, `path_prefixes`, `timeout_seconds`) with `backing_uri` ending in `/google_user_grant`; `scopes` must be a subset of the stored grant, and there are no `response_secret_*` fields. `path` may carry a query string, and the exact path and query, `host` and `body_sha256` are bound into the `ad1_` digest. `access.pending` returns a plain-English `summary` (`DANGEROUS ...` for write scopes or non-GET methods). Invoke results are Google's response with `access_token`, `refresh_token` and `id_token` fields replaced by `<concealed by passd>`.
 
+## Google master and minted children
+
+`google_user.import` accepts `"role":"master"`. Such an item can only back `google_user_oauth` capabilities with a `mint` declaration; raw `secret.use`/`secret.reveal` leases on it are refused.
+
+```json
+{"op":"capability.put","admin_password":"***","params":{"id":"yt.read","kind":"google_user_oauth","backing_uri":"pass://Google/master/google_user_grant",
+ "mint":"impersonate","target_service_account":"yt-reader@proj.iam.gserviceaccount.com","scopes":["https://www.googleapis.com/auth/youtube.readonly"],
+ "hosts":["youtube.googleapis.com"],"methods":["GET"],"path_prefixes":["/youtube/v3/"]}}
+```
+
+`mint` is one of `none` (refused for a master), `downscope`, `impersonate`, `mint_api_key`, `mint_sa_key`. Extra fields: `target_service_account` (must end in `.iam.gserviceaccount.com`), `allow_broad_scope`, `allow_sa_key`, `key_ttl_seconds` (60..2592000, required for the key modes). The `mint` object appears in `access.pending` cards and is part of the `ad1_` digest. `mint.list` and `mint.sweep` (admin) list and delete expired minted keys; they return ids, counts and expiry only.
+
 ## Legacy exact-secret RPCs
 
 The following v0.2 RPCs remain available for migration/backward compatibility:

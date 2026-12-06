@@ -71,6 +71,10 @@ The typed contract verifies that the adapter never receives the private Proton b
 
 `tests/test_google_user_oauth.py`: 35 tests, no network (fake token endpoint and Gmail, patched DNS, fake credentials). Covered: client JSON validation and stdin-only intake (no secret argv flags); import returns metadata only and nothing secret reaches disk; refresh exchange asks only for the capability's scopes; scope-subset enforcement at define, approve and invoke; host/path/method/query/body binding; agent host ceiling; use budget and expiry; per-lease in-memory token cache evicted on exhaustion, revoke and stale; token, refresh token and client secret absent from responses, audit, logging and on-disk files; token-field redaction anywhere in JSON; Gmail summaries including DANGEROUS; the loopback login (PKCE challenge matches the exchanged verifier, wrong state ignored, denial/timeout/under-granted scopes fail, CLI prints only the consent URL); the RPC socket flow.
 
+## Google master / mint (2026-12-06)
+
+`tests/test_google_master_mint.py`: 32 tests, no network (fake oauth2, iamcredentials, apikeys, iam and API hosts; patched DNS; fake credentials). Covered: master raw use refused at define and for secret leases; downscope subset enforced and cloud-platform refused; the master's cloud-platform token only ever sent to iamcredentials; exact `generateAccessToken` body with `lifetime <= lease` and the 1h cap; child token used only on the declared host/path; BROAD flag required and shown; API key without `apiTargets` refused; key string moved to custody and redacted; sweep deletes expired keys and custody items, is idempotent, retries failures, and resolves never-polled operations; SA key needs flag and TTL; no token or key in responses, audit, logs, listings or on disk; per-lease cache reuse and eviction; approval invalidated by definition change; CLI surface.
+
 ## Performance receipt
 
 `benchmarks/baseline-20260918.json` was generated with 1,000 local iterations and 100 full loopback invocations. `benchmarks/compare.py` passes when comparing the baseline to itself, proving the regression-gate format is consumable.
