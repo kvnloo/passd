@@ -266,12 +266,12 @@ class ImpersonateTest(Base):
         self.assertEqual(call["path"], f"/v1/projects/-/serviceAccounts/{SA}:generateAccessToken")
         body = json.loads(call["body"])
         self.assertEqual(body["scope"], [YT])
-        self.assertEqual(body["lifetime"], "600s")  # never longer than the lease
-        # a long lease is capped at 1h
+        self.assertEqual(body["lifetime"], "60s")  # one approved call: the child token lives a minute, never 1h
+        # the approval window itself is capped, so a long ask can never mint longer
         self.put_impersonate("yt2")
-        self.run_cap("yt2", path=YT_PATH, ttl=24 * 3600)
+        self.run_cap("yt2", path=YT_PATH, ttl=3000)
         long_call = [c for c in self.fake.calls if c["host"] == google_master.IAMCRED_HOST][-1]
-        self.assertEqual(json.loads(long_call["body"])["lifetime"], "3600s")
+        self.assertEqual(json.loads(long_call["body"])["lifetime"], "60s")
 
     def test_master_token_only_reaches_oauth_and_iamcredentials(self):
         self.put_impersonate()
@@ -302,9 +302,9 @@ class ImpersonateTest(Base):
 
     def test_summary_and_broad_marking(self):
         self.put_impersonate()
-        self.request("yt", path=YT_PATH, ttl=3600)
+        self.request("yt", path=YT_PATH, ttl=3000)
         card = self.service.pending_access()[0]
-        self.assertEqual(card["summary"], "mint 1h token for sa yt-reader@proj-example-1 (scope youtube.readonly) → GET youtube.googleapis.com" + YT_PATH)
+        self.assertEqual(card["summary"], "mint 1m token for sa yt-reader@proj-example-1 (scope youtube.readonly) → GET youtube.googleapis.com" + YT_PATH)
         self.assertEqual(card["mint"]["target_service_account"], SA)
         self.service.deny_access(card["id"])
         self.put_impersonate("big", scopes=[CLOUD], allow_broad_scope=True, hosts=["compute.googleapis.com"], path_prefixes=["/compute/"])
@@ -321,24 +321,27 @@ class ImpersonateTest(Base):
 
     def test_cache_and_eviction(self):
         self.put_impersonate()
-        self.approve(self.request("yt", path=YT_PATH, uses=2))
+        for uses in (2, 3, 100):
+            with self.assertRaises(ValidationError):
+                self.request("yt", path=YT_PATH, uses=uses)  # Google access is one approval = one use
+        self.approve(self.request("yt", path=YT_PATH))
         self.invoke("yt", path=YT_PATH)
-        self.invoke("yt", path=YT_PATH)
-        self.assertEqual(len(self.fake.child_tokens), 1)  # reused within the lease
-        self.assertEqual(len(self.fake.master_tokens), 1)
-        # lease exhausted -> evicted: a second lease mints a fresh child
-        self.approve(self.request("yt", path=YT_PATH, uses=1))
+        self.assertEqual(len(self.fake.child_tokens), 1)
+        with self.assertRaises(PermissionDenied):
+            self.invoke("yt", path=YT_PATH)  # spent
+        self.assertEqual(len(self.fake.child_tokens), 1)
+        # the next call needs its own approval and a freshly minted child
+        self.approve(self.request("yt", path=YT_PATH))
         self.invoke("yt", path=YT_PATH)
         self.assertEqual(len(self.fake.child_tokens), 2)
-        # revoking a lease drops its token
-        req = self.request("yt", path=YT_PATH, uses=3)
+        self.assertNotEqual(self.fake.child_tokens[0], self.fake.child_tokens[1])
+        # revoking an approved-but-unused request leaves nothing minted
+        req = self.request("yt", path=YT_PATH)
         self.approve(req)
-        self.invoke("yt", path=YT_PATH)
-        self.assertEqual(len(self.fake.child_tokens), 3)
         self.service.revoke_access(req["id"])
         with self.assertRaises(PermissionDenied):
             self.invoke("yt", path=YT_PATH)
-        self.assertEqual(len(self.fake.child_tokens), 3)
+        self.assertEqual(len(self.fake.child_tokens), 2)
 
     def test_denied_impersonation_is_a_clean_error(self):
         self.put_impersonate()
@@ -539,8 +542,8 @@ class CliTest(unittest.TestCase):
 
 class PolicyUnitTest(unittest.TestCase):
     def test_helpers(self):
-        self.assertEqual(google_master.child_lifetime(10 ** 6), 3600)
-        self.assertEqual(google_master.child_lifetime(90), 90)
+        self.assertEqual(google_master.child_lifetime(10 ** 6), 60)
+        self.assertEqual(google_master.child_lifetime(45), 45)
         self.assertEqual(google_master.fmt_duration(3600), "1h")
         with self.assertRaises(PermissionDenied):
             google_master.assert_master_host("https://gmail.googleapis.com/x")

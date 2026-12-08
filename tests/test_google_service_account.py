@@ -342,8 +342,10 @@ class GoogleCapabilityFlowTest(GoogleCapabilityBase):
         root.addHandler(handler)
         root.setLevel(logging.DEBUG)
         try:
-            self.approve(self.request(uses=2))
-            outputs = [self.invoke(), self.invoke()]
+            self.approve(self.request())
+            outputs = [self.invoke()]
+            self.approve(self.request())
+            outputs.append(self.invoke())
             outputs.append(self.service.list_audit(limit=1000))
             outputs.append(self.service.pending_access(status=None))
             outputs.append(self.service.access_status(self.agent_row))
@@ -362,28 +364,28 @@ class GoogleCapabilityFlowTest(GoogleCapabilityBase):
             self.assertNotIn(pem_body, hay)
 
     def test_token_cached_in_memory_per_lease_only(self):
-        self.approve(self.request(uses=3))
-        self.invoke(); self.invoke()
+        for uses in (2, 3):
+            with self.assertRaises(ValidationError):
+                self.request(uses=uses)  # one approval = one use
+        self.approve(self.request())
+        self.invoke()
         self.assertEqual(self.fake.token_calls, 1)
-        self.assertEqual(len(self.fake.issued), 1)
-        self.assertEqual(self.fake.api_calls[0]["auth"], self.fake.api_calls[1]["auth"])
-        # A separate lease never reuses another lease's token.
+        self.assertEqual(len(self.service._google_tokens), 0)  # spent lease: nothing cached
+        # A separate approval never reuses another approval's token.
         other_body = json.dumps({"displayName": "maps", "restrictions": {"apiTargets": [{"service": "maps.googleapis.com"}]}})
         self.approve(self.request(body=other_body))
         self.invoke(body=other_body)
         self.assertEqual(self.fake.token_calls, 2)
-        # Exhausting the second lease evicts its token.
-        self.assertEqual(len(self.service._google_tokens), 1)
+        self.assertEqual(len(self.service._google_tokens), 0)
 
     def test_revoke_drops_cached_token(self):
-        req = self.request(uses=3)
+        req = self.request()
         self.approve(req)
-        self.invoke()
-        self.assertEqual(len(self.service._google_tokens), 1)
         self.service.revoke_access(req["id"])
         self.assertEqual(len(self.service._google_tokens), 0)
         with self.assertRaises(PermissionDenied):
             self.invoke()
+        self.assertEqual(self.fake.api_calls, [])
 
     def test_host_path_method_and_body_enforcement(self):
         with self.assertRaises(PermissionDenied):
@@ -396,7 +398,7 @@ class GoogleCapabilityFlowTest(GoogleCapabilityBase):
             self.request(path=KEYS_PREFIX + "/../../../other/keys")
         with self.assertRaises(ValidationError):
             self.request(path=KEYS_PREFIX + "?keyId=x")
-        self.approve(self.request(uses=5))
+        self.approve(self.request())
         # Approved body/path/method/host are exact.
         with self.assertRaises(PermissionDenied):
             self.invoke(body=json.dumps({"displayName": "youtube-data"}))  # restriction removed
@@ -430,14 +432,13 @@ class GoogleCapabilityFlowTest(GoogleCapabilityBase):
         self.assertEqual(len(self.fake.api_calls), 1)
 
     def test_lease_expiry_enforced(self):
-        req = self.request(uses=5)
+        req = self.request()
         self.approve(req)
-        self.invoke()
         self.service.db.execute("UPDATE access_requests SET expires_at=? WHERE id=?", (1, req["id"]))
         self.service.db.commit()
         with self.assertRaises(PermissionDenied):
             self.invoke()
-        self.assertEqual(len(self.fake.api_calls), 1)
+        self.assertEqual(len(self.fake.api_calls), 0)
 
     def test_token_cache_never_outlives_lease(self):
         cache = google_sa.TokenCache(clock=lambda: 1000.0)
@@ -516,8 +517,7 @@ class GoogleCapabilityFlowTest(GoogleCapabilityBase):
         self.assertEqual(self.fake.api_calls, [])
 
     def test_backing_key_rotation_stales_lease(self):
-        self.approve(self.request(uses=3))
-        self.invoke()
+        self.approve(self.request())
         other = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()).decode()
         rotated = self.service.import_google_service_account("Google", "credential-minter", json.dumps(sa_key(private_key=other)))
@@ -525,7 +525,7 @@ class GoogleCapabilityFlowTest(GoogleCapabilityBase):
         self.assertEqual(self.service.db.execute("SELECT COUNT(*) FROM items").fetchone()[0], 1)
         with self.assertRaises(PermissionDenied):
             self.invoke()
-        self.assertEqual(len(self.fake.api_calls), 1)
+        self.assertEqual(len(self.fake.api_calls), 0)
         self.assertEqual(len(self.service._google_tokens), 0)  # stale lease's token dropped
 
     def test_import_refuses_to_shadow_unrelated_item(self):

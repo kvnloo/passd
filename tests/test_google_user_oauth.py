@@ -14,7 +14,7 @@ from email.message import Message
 from pathlib import Path
 from unittest import mock
 
-from passd import google_sa, google_user
+from passd import google_master, google_sa, google_user
 from passd.cli import build_parser, read_google_user_stdin
 from passd.client import PassdClient, RpcError
 from passd.config import Config
@@ -310,7 +310,7 @@ class FlowTest(Base):
         self.assertNotIn(self.fake.issued[0], json.dumps(result))
 
     def test_query_is_bound_into_the_approval(self):
-        self.approve(self.request(uses=3))
+        self.approve(self.request())
         with self.assertRaises(PermissionDenied):
             self.invoke(path=MESSAGES + "?q=from%3Aeveryone&format=full")
         with self.assertRaises(PermissionDenied):
@@ -329,7 +329,7 @@ class FlowTest(Base):
             self.request(path=MESSAGES + "/../settings/filters")
         with self.assertRaises(ValidationError):
             self.request(path=MESSAGES + "?q=x#frag")
-        self.approve(self.request(uses=5))
+        self.approve(self.request())
         with self.assertRaises(PermissionDenied):
             self.invoke(body="{}")  # body bound (none approved)
         with self.assertRaises(PermissionDenied):
@@ -369,40 +369,45 @@ class FlowTest(Base):
         self.assertEqual(len(self.fake.api_calls), 1)
 
     def test_lease_expiry_enforced(self):
-        req = self.request(uses=5)
+        req = self.request()
         self.approve(req)
-        self.invoke()
         self.service.db.execute("UPDATE access_requests SET expires_at=? WHERE id=?", (1, req["id"]))
         self.service.db.commit()
         with self.assertRaises(PermissionDenied):
             self.invoke()
-        self.assertEqual(len(self.fake.api_calls), 1)
+        self.assertEqual(len(self.fake.api_calls), 0)
 
-    def test_token_cached_per_lease_and_evicted(self):
-        req = self.request(uses=3)
-        self.approve(req)
-        self.invoke(); self.invoke()
-        self.assertEqual(len(self.fake.token_calls), 1)
-        self.assertEqual(self.fake.api_calls[0]["auth"], self.fake.api_calls[1]["auth"])
-        self.assertEqual(len(self.service._google_tokens), 1)
-        # Exhaustion on the last use evicts.
+    def test_one_approval_one_call_and_token_never_reused(self):
+        self.approve(self.request())
         self.invoke()
+        self.assertEqual(len(self.fake.token_calls), 1)
         self.assertEqual(len(self.service._google_tokens), 0)
-        # A different lease never reuses it.
-        other = self.request(path=MESSAGES + "?q=x")
-        self.approve(other)
-        self.invoke(path=MESSAGES + "?q=x")
+        with self.assertRaises(PermissionDenied):
+            self.invoke()  # the single use is spent
+        self.assertEqual(len(self.fake.api_calls), 1)
+        # The next identical search needs a fresh approval and a freshly minted token.
+        self.approve(self.request())
+        self.invoke()
         self.assertEqual(len(self.fake.token_calls), 2)
+        self.assertNotEqual(self.fake.api_calls[0]["auth"], self.fake.api_calls[1]["auth"])
+
+    def test_multi_use_and_long_windows_refused(self):
+        for uses in (2, 3, 100):
+            with self.assertRaises(ValidationError):
+                self.request(uses=uses)
+        req = self.request(ttl=3000)
+        card = [c for c in self.service.pending_access() if c["id"] == req["id"]][0]
+        self.assertEqual(card.get("requested_ttl"), google_master.GOOGLE_MAX_APPROVAL_WINDOW)
+        self.assertEqual(card.get("requested_uses"), 1)
 
     def test_revoke_drops_cached_token(self):
-        req = self.request(uses=3)
+        req = self.request()
         self.approve(req)
-        self.invoke()
-        self.assertEqual(len(self.service._google_tokens), 1)
         self.service.revoke_access(req["id"])
         self.assertEqual(len(self.service._google_tokens), 0)
         with self.assertRaises(PermissionDenied):
             self.invoke()
+        self.assertEqual(len(self.fake.api_calls), 0)
 
     def test_cache_expiry_is_min_of_token_and_lease(self):
         t = [1000.0]
@@ -412,23 +417,14 @@ class FlowTest(Base):
         self.assertEqual(cache.get(("lease",)), "tok")
         t[0] += 2
         self.assertIsNone(cache.get(("lease",)))
-        # Lease shorter than the token: the service passes min(expires_in, lease_left).
-        req = self.request(uses=5, ttl=90)
-        self.approve(req)
-        self.invoke()
-        (key,) = list(self.service._google_tokens._entries)
-        expires_at = self.service._google_tokens._entries[key][1]
-        import time
-        self.assertLessEqual(expires_at, time.time() + 90 - google_sa.TOKEN_EXPIRY_SKEW + 2)
 
     def test_grant_rotation_stales_lease(self):
-        self.approve(self.request(uses=3))
-        self.invoke()
+        self.approve(self.request())
         rotated = self.service.import_google_user("Google", "kevin-gmail", json.dumps(client_json()), REFRESH + "ROTATED", [READONLY, CAL])
         self.assertEqual(rotated["id"], self.imported["id"])
         with self.assertRaises(PermissionDenied):
             self.invoke()
-        self.assertEqual(len(self.fake.api_calls), 1)
+        self.assertEqual(len(self.fake.api_calls), 0)
         self.assertEqual(len(self.service._google_tokens), 0)
 
     def test_regrant_with_fewer_scopes_blocks_approval(self):
@@ -489,8 +485,10 @@ class RedactionAndLeakTest(Base):
         root.addHandler(handler)
         root.setLevel(logging.DEBUG)
         try:
-            self.approve(self.request(uses=2))
-            outputs = [self.invoke(), self.invoke()]
+            self.approve(self.request())
+            outputs = [self.invoke()]
+            self.approve(self.request())
+            outputs.append(self.invoke())
             outputs.append(self.service.list_audit(limit=1000))
             outputs.append(self.service.pending_access(status=None))
             outputs.append(self.service.access_status(self.agent_row))

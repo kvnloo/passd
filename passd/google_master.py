@@ -33,7 +33,9 @@ CLOUD_PLATFORM = google_sa.GOOGLE_SCOPE_PREFIX + "cloud-platform"
 MINT_MODES = ("none", "downscope", "impersonate", "mint_api_key", "mint_sa_key")
 KEY_MODES = ("mint_api_key", "mint_sa_key")
 IMPERSONATING_MODES = ("impersonate", "mint_api_key", "mint_sa_key")
-MAX_CHILD_LIFETIME = 3600
+MAX_CHILD_LIFETIME = 60  # one approved call: a minted child token lives one minute, never 1h
+GOOGLE_MAX_USES = 1  # every Google approval is good for exactly one request
+GOOGLE_MAX_APPROVAL_WINDOW = 600  # seconds the approved single use may wait to be called
 MIN_KEY_TTL = 60
 MAX_KEY_TTL = 30 * 86400
 SWEEP_TOKEN_LIFETIME = 300
@@ -215,7 +217,7 @@ def assert_master_host(url: str) -> None:
 
 
 def child_lifetime(lease_left: int) -> int:
-    """Seconds a minted child token may live: never past the lease, never past 1h."""
+    """Seconds a minted child token may live: never past the lease, never past 60s."""
     return max(1, min(MAX_CHILD_LIFETIME, int(lease_left)))
 
 

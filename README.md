@@ -242,7 +242,7 @@ passd capability put-google-sa gcp.apikeys.create \
   --response-secret-field keyString
 ```
 
-At invoke time passd signs an RS256 JWT (`iss`/`sub` = `client_email`, `aud` = `token_uri`, `exp - iat <= 3600`) with the SA key, exchanges it at `https://oauth2.googleapis.com/token`, which is the only token endpoint it accepts, and injects `Authorization: Bearer …` into the approved request. The token is cached in memory per lease only.
+At invoke time passd signs an RS256 JWT (`iss`/`sub` = `client_email`, `aud` = `token_uri`, `exp - iat <= 3600`) with the SA key, exchanges it at `https://oauth2.googleapis.com/token`, which is the only token endpoint it accepts, and injects `Authorization: Bearer …` into the approved request. Google approvals are single-use, so the token is minted for that one call only and never reused.
 
 Differences from `http_secret`:
 
@@ -267,7 +267,7 @@ passd capability put-google-user gmail.readonly.search \
   --host gmail.googleapis.com --method GET --path-prefix /gmail/v1/users/me/messages
 ```
 
-passd exchanges the refresh token at `https://oauth2.googleapis.com/token` (the only endpoint it accepts), asking only for the capability's scopes, which must be a subset of the stored grant's. The access token is cached in memory per lease and evicted at the earlier of token expiry minus 60s and lease expiry, and on revoke, exhaustion or stale.
+passd exchanges the refresh token at `https://oauth2.googleapis.com/token` (the only endpoint it accepts), asking only for the capability's scopes, which must be a subset of the stored grant's. Each approval is single-use: the access token is minted for that one call, never reused for another request, and dropped after use.
 
 Differences from `google_service_account`: the exact query string (for example a Gmail search) is bound into the lease; responses are returned as-is, but any `access_token`/`refresh_token`/`id_token` field is redacted; there is no minted-secret custody. `access pending` shows a plain-English `summary` such as `read Gmail: search "from:example.com" (metadata)`; anything using `gmail.send`/`gmail.modify`-style scopes, or a non-GET method, reads as `DANGEROUS`. See [examples/gmail-reader.md](examples/gmail-reader.md).
 
@@ -287,10 +287,10 @@ They are not the recommended AI-native interface. A default v0.3 agent lacks tho
 Instead of a service-account key, keep **one** Google master in custody: your own `google_user_oauth` grant, logged in once with `passd item google-user-login --role master --scopes cloud-platform,gmail.readonly,userinfo.email`. The master is never usable for a raw API call. A capability backed by it must declare a mint mode, and passd refuses `--mint none` on a master:
 
 - `downscope`: refresh the master with a narrower `scope` (never cloud-platform). Used for Gmail, which service accounts cannot reach.
-- `impersonate`: the master's cloud-platform token is sent only to `oauth2.googleapis.com` and `iamcredentials.googleapis.com`, to mint a child token for a declared service account (`--target-service-account`) with exactly the capability's scopes and `lifetime <= lease TTL <= 1h`. cloud-platform for a child needs `--allow-broad-scope` and reads as BROAD on the approval card.
+- `impersonate`: the master's cloud-platform token is sent only to `oauth2.googleapis.com` and `iamcredentials.googleapis.com`, to mint a child token for a declared service account (`--target-service-account`) with exactly the capability's scopes and `lifetime <= 60s`. cloud-platform for a child needs `--allow-broad-scope` and reads as BROAD on the approval card.
 - `mint_api_key` / `mint_sa_key`: create a restricted API key (`restrictions.apiTargets` required) or, with `--allow-sa-key`, a service-account key. Both need `--key-ttl`; the key goes to custody and `passd mint sweep` deletes it at Google and in custody when it expires.
 
-Child tokens are in-memory, per-lease, and evicted with the lease like the other Google kinds. Every mint is audited (mode, scopes, target SA, lifetime, key id, expiry; never values). Full guide: [examples/google-minter.md](examples/google-minter.md); the earlier SA-key guide is [examples/google-minter-sa-key.md](examples/google-minter-sa-key.md).
+Google approvals are single-use: one approval covers one exact request and exactly one call (`max_uses` must be 1, approval window capped at 10 minutes). Child tokens live at most 60s, are in-memory, and are never reused across calls. Every mint is audited (mode, scopes, target SA, lifetime, key id, expiry; never values). Full guide: [examples/google-minter.md](examples/google-minter.md); the earlier SA-key guide is [examples/google-minter-sa-key.md](examples/google-minter-sa-key.md).
 
 ## Authority kernel alignment
 

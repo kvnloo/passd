@@ -227,3 +227,7 @@ Default v0.3 machine identities do not receive their required legacy scopes.
 - `ad1_...`: canonical request/approval digest.
 
 `health` reports protocol version `3`.
+
+### Google capabilities are single-use
+
+For `google_service_account` and `google_user_oauth` capabilities, `capability.request` requires `max_uses` = 1 (anything else is a validation error) and clamps `ttl_seconds` to 600. One human approval covers one exact request (host, method, path, query, body hash); the next request needs a new approval. The minted child token lives at most 60s and is never reused.
