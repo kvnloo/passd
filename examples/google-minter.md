@@ -18,7 +18,7 @@ agent ──request──► passd ──(human approves exact call)──► le
                      │
    ┌─ downscope ─────┴─► oauth2 token endpoint, scope=<subset>        ─► Gmail etc.
    ├─ impersonate ───────► master token ─► iamcredentials generateAccessToken
-   │                        (sa, scopes, lifetime<=lease<=1h)         ─► child token ─► API host
+   │                        (sa, scopes, lifetime<=60s, one use)         ─► child token ─► API host
    ├─ mint_api_key ──────► impersonated minter token ─► apikeys v2 create (apiTargets REQUIRED)
    │                        keyString -> custody, expires_at recorded; `passd mint sweep` deletes it
    └─ mint_sa_key ───────► (opt-in) iam keys.create, same custody + sweep
@@ -85,7 +85,7 @@ passd capability put-google-user gmail.readonly.search --backing-uri $M --mint d
   --scope https://www.googleapis.com/auth/gmail.readonly \
   --host gmail.googleapis.com --method GET --path-prefix /gmail/v1/users/me/messages
 
-# YouTube read: 1h-max token for the yt-reader SA, scope youtube.readonly, only that host
+# YouTube read: 60s single-use token for the yt-reader SA, scope youtube.readonly, only that host
 passd capability put-google-user yt.read --backing-uri $M --mint impersonate \
   --target-service-account yt-reader@proj-example-1.iam.gserviceaccount.com \
   --scope https://www.googleapis.com/auth/youtube.readonly \
@@ -104,7 +104,7 @@ Rules passd enforces:
 | mode | what it does | refuses |
 |---|---|---|
 | `downscope` | refresh the master with a subset `scope` | cloud-platform; scopes outside the master grant |
-| `impersonate` | master token (only ever sent to oauth2 + iamcredentials) → `generateAccessToken` for the SA with the capability's scopes and `lifetime <= lease TTL` (max 3600s); the child token goes to the capability's host/path only | SA not ending in `.iam.gserviceaccount.com`; `cloud-platform` unless `--allow-broad-scope` (shown as BROAD) |
+| `impersonate` | master token (only ever sent to oauth2 + iamcredentials) → `generateAccessToken` for the SA with the capability's scopes and `lifetime <= lease TTL` (max 60s; one approval = one call); the child token goes to the capability's host/path only | SA not ending in `.iam.gserviceaccount.com`; `cloud-platform` unless `--allow-broad-scope` (shown as BROAD) |
 | `mint_api_key` | creates an API key; `keyString` goes to custody (redacted from the response), `expires_at` recorded | a body without `restrictions.apiTargets`; missing or out-of-range `--key-ttl` (60s to 30d) |
 | `mint_sa_key` | creates an SA JSON key into custody (opt-in) | without `--allow-sa-key` and a `--key-ttl` |
 

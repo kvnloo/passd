@@ -808,6 +808,11 @@ class PassdService:
 
         cap_row = self.get_capability_row(capability_id)
         definition = self._capability_payload(cap_row)
+        if definition["kind"] in GOOGLE_KINDS:
+            # Google access is approve-each-request: one exact request, one use.
+            if max_uses != google_master.GOOGLE_MAX_USES:
+                raise ValidationError("Google capabilities are single-use: each request needs its own approval (max_uses must be 1)")
+            ttl_seconds = min(ttl_seconds, google_master.GOOGLE_MAX_APPROVAL_WINDOW)
         method, path = self._validate_capability_invocation(definition, method, path)
         target_host = self._capability_host(definition, host)
         ceiling = json.loads(agent["allowed_hosts_json"])
@@ -1602,9 +1607,7 @@ class PassdService:
         cache_key = (grant["id"], definition["id"], credential_ver, tuple(definition["scopes"]), mode, mint.get("target_service_account"))
         timeout = float(definition.get("timeout_seconds", 20.0))
         with self._google_lock:
-            token = self._google_tokens.get(cache_key)
-            if token:
-                return token
+            token = None  # single-use approvals: never reuse a minted token
             lease_left = int(grant["expires_at"] or 0) - now()
             lifetime = google_master.child_lifetime(lease_left)
             if mode in google_master.IMPERSONATING_MODES:
@@ -1860,9 +1863,7 @@ class PassdService:
     def _google_access_token(self, grant, definition: dict, key_data: dict, credential_ver: str) -> str:
         cache_key = (grant["id"], definition["id"], credential_ver, tuple(definition["scopes"]))
         with self._google_lock:
-            token = self._google_tokens.get(cache_key)
-            if token:
-                return token
+            token = None  # single-use approvals: never reuse a minted token
             token, expires_in = self._google_fetch_token(key_data, list(definition["scopes"]), float(definition.get("timeout_seconds", 20.0)))
             # Cache only for the lifetime of both the token and the lease.
             lease_left = int(grant["expires_at"] or 0) - now()

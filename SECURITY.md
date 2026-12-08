@@ -98,7 +98,7 @@ Those are admin-side capability definition fields.
 
 - The master (`role: master`) is a `google_user_oauth` grant that is never usable raw: a master-backed capability must declare a mint mode, and `secret.use`/`secret.reveal` leases on it are refused.
 - The master's cloud-platform access token is only ever sent to `oauth2.googleapis.com` and `iamcredentials.googleapis.com`; child tokens go only to the capability's declared hosts/paths.
-- Child tokens are minimal-scope, `lifetime <= lease TTL <= 1h`, in memory, keyed per lease, evicted on exhaustion/revoke/expiry, and never returned or logged. `cloud-platform` for a child needs an explicit flag.
+- Child tokens are minimal-scope, `lifetime <= 60s`, single-use (one approval = one request = one call; `max_uses` must be 1, approval window <= 10 min), in memory, never reused, and never returned or logged. `cloud-platform` for a child needs an explicit flag.
 - Minted API keys must carry `apiTargets`; SA keys need an explicit flag. Key material goes straight to custody, with a recorded expiry that `passd mint sweep` enforces by deleting the key at Google.
 - Residual risk: whoever holds the master refresh token plus `serviceAccountTokenCreator` on a SA can mint for that SA, so grant that role per service account, never project-wide.
 
